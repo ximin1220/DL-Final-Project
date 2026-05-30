@@ -1,7 +1,45 @@
 *.pyc
-.vscode
-submodules
-ckpt
-static
-pic
-logs
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+
+.vscode/
+.idea/
+
+# Dependencies / external code
+submodules/
+
+# Datasets
+IGS_data/
+data/
+datasets/
+
+# Checkpoints / weights
+ckpt/
+checkpoints/
+*.pth
+*.pt
+*.bin
+*.safetensors
+
+# Experiment outputs
+logs/
+tensorboard_logs/
+agmnet_training_log/
+AGMnet_train_log/
+runs/
+outputs/
+results/
+
+# Rendered / generated assets
+static/
+pic/
+eval_pred/
+free_views/
+*.mp4
+*.gif
+
+# Notebook / OS junk
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

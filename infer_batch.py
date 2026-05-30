@@ -145,11 +145,12 @@ def test_rendering_speed(batch):
     return  fps
 def infer(cfg):
     cfg.data.data.up_sample = cfg.system.up_sample
+    num_workers = int(cfg.opt.get("num_workers", 0))
 
     dataset = igs.find(cfg.data.data_cls)(cfg.data.data,training=False)
     dataloader = DataLoader(dataset,
                         batch_size=cfg.opt.eval_batch_size, 
-                        num_workers=10, # warn hardcode
+                        num_workers=num_workers,
                         shuffle=False,#False
                         collate_fn=dataset.collate
                     )
