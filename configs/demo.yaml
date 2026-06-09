@@ -4,7 +4,7 @@ data:
   data:
     background_color: [0.0, 0.0, 0.0]
 
-    data_path: sear_steak_total_50_interval_5.json
+    data_path: "sear_steak_total_50_interval_${opt.eval_batch_size}.json"
 
     input_height: 512
     input_width: 512
@@ -33,7 +33,7 @@ opt:
   exp_name : "test"
 
 
-  workspace: 'logs/${opt.project}/${opt.exp_name}/test_50_50frame'
+  workspace: 'logs/${opt.project}/${opt.exp_name}/test_50_50frame_interval${opt.eval_batch_size}'
 
 
   resume_path: "igs"

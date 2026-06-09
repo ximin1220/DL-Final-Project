@@ -143,13 +143,94 @@ def test_rendering_speed(batch):
             duration.append(time.time()-start)
     fps = 1/np.mean(duration)
     return  fps
+
+
+def compute_motion_score(gs):
+    xyz_score = 0.0
+    rot_score = 0.0
+
+    if getattr(gs, "resi_xyz", None) is not None and gs.resi_xyz.numel() > 0:
+        xyz_score = torch.linalg.vector_norm(gs.resi_xyz.detach(), ord=2, dim=-1).mean().item()
+
+    if getattr(gs, "resi_rotation", None) is not None and gs.resi_rotation.numel() > 0:
+        quat = F.normalize(gs.resi_rotation.detach(), dim=-1)
+        quat_w = torch.clamp(torch.abs(quat[:, 0]), 0.0, 1.0)
+        rot_score = (2.0 * torch.arccos(quat_w)).mean().item()
+
+    return {
+        "translation": xyz_score,
+        "rotation": rot_score,
+        "combined": xyz_score + rot_score,
+    }
+
+
+def compute_error_score(pred_image, gt_image):
+    pred_image = torch.clamp(pred_image.detach(), 0, 1)
+    gt_image = gt_image.detach()
+    l1 = torch.mean(torch.abs(pred_image - gt_image)).item()
+    mse = torch.mean((pred_image - gt_image) ** 2).item()
+    psnr = -10.0 * math.log10(max(mse, 1e-12))
+    return {
+        "l1": l1,
+        "mse": mse,
+        "psnr": psnr,
+    }
+
+
+def compute_optical_flow_score(cur_image, next_image):
+    def _to_gray_uint8(image):
+        image = torch.clamp(image.detach(), 0, 1).float().cpu()
+        image = image.permute(1, 2, 0).numpy()
+        image = (image * 255.0).round().astype(np.uint8)
+        return cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+
+    cur_gray = _to_gray_uint8(cur_image)
+    next_gray = _to_gray_uint8(next_image)
+
+    flow = cv2.calcOpticalFlowFarneback(
+        cur_gray,
+        next_gray,
+        None,
+        pyr_scale=0.5,
+        levels=3,
+        winsize=15,
+        iterations=3,
+        poly_n=5,
+        poly_sigma=1.2,
+        flags=0,
+    )
+
+    magnitude = np.linalg.norm(flow, axis=2)
+    return {
+        "mean": float(np.mean(magnitude)),
+        "p90": float(np.percentile(magnitude, 90)),
+        "max": float(np.max(magnitude)),
+    }
+
+
+def compute_history_quantile(history, quantile, fallback=None):
+    if len(history) == 0:
+        return fallback
+    return float(np.quantile(np.asarray(history, dtype=np.float32), quantile))
+
+
 def infer(cfg):
     cfg.data.data.up_sample = cfg.system.up_sample
     num_workers = int(cfg.opt.get("num_workers", 0))
+    adaptive_cfg = cfg.opt.get("adaptive_keyframe", {})
+    adaptive_enabled = bool(adaptive_cfg.get("enable", False))
+    adaptive_min_gap = int(adaptive_cfg.get("min_gap", 3))
+    adaptive_max_gap = int(adaptive_cfg.get("max_gap", 10))
+    adaptive_warmup = int(adaptive_cfg.get("warmup_frames", 5))
+    adaptive_error_quantile = float(adaptive_cfg.get("error_quantile", 0.9))
+    adaptive_flow_quantile = float(adaptive_cfg.get("flow_quantile", 0.9))
+    adaptive_use_flow = bool(adaptive_cfg.get("use_flow_trigger", True))
+    adaptive_trigger_mode = str(adaptive_cfg.get("trigger_mode", "error_or_flow_guarded"))
 
     dataset = igs.find(cfg.data.data_cls)(cfg.data.data,training=False)
+    dataloader_batch_size = 1 if getattr(dataset, "group_by_cur_frame", False) else cfg.opt.eval_batch_size
     dataloader = DataLoader(dataset,
-                        batch_size=cfg.opt.eval_batch_size, 
+                        batch_size=dataloader_batch_size, 
                         num_workers=num_workers,
                         shuffle=False,#False
                         collate_fn=dataset.collate
@@ -187,9 +268,13 @@ def infer(cfg):
     mask_num = []#number of masked
     points_num = [] #number of keyframe points
     out_images = []
+    frame_scores = []
     pbar = tqdm(enumerate(dataloader), total = len(dataloader))
     big_mask = None
     perframe_times = []
+    error_history = []
+    flow_history = []
+    last_keyframe_frame = 0
 
     if model.render.cfg.sh_degree != cfg.data.data.max_sh_degree:
         # align training sh_degree to eval sh_degree
@@ -220,7 +305,7 @@ def infer(cfg):
 
         duration = time.time()-start_time# the duration of AGM-Net inference
 
-        perframe_times+=[duration/batch['images_output'].shape[0] for i in range(batch['images_output'].shape[0])]
+        perframe_times += [duration / batch['images_output'].shape[0] for i in range(batch['images_output'].shape[0])]
 
         pred_images = out['images_pred'][:,0:1]
         out_images.extend([img for img in pred_images.detach().squeeze(1).cpu()])
@@ -231,17 +316,133 @@ def infer(cfg):
         psnr = -10 * torch.log10(torch.mean((pred_images.detach() - gt_images) ** 2, dim=(1,2,3,4)))
         psnrs += psnr.tolist()
 
+        item_indices = batch.get("item_indices")
+        if item_indices is None:
+            batch_item_start = idx * cfg.opt.eval_batch_size
+            item_indices = torch.arange(
+                batch_item_start,
+                batch_item_start + len(out["3dgs"]),
+                device=pred_images.device,
+                dtype=torch.long,
+            )
+        for frame_offset, gs_frame in enumerate(out["3dgs"]):
+            item_idx = int(item_indices[frame_offset].item())
+            item_meta = dataset.items[item_idx] if item_idx < len(dataset.items) else {}
+            motion_score = compute_motion_score(gs_frame)
+            error_score = compute_error_score(pred_images[frame_offset], gt_images[frame_offset])
+            flow_score = compute_optical_flow_score(
+                batch["cur_images_input"][frame_offset, 0],
+                batch["next_images_input"][frame_offset, 0],
+            )
+            frame_record = {
+                "frame_index": item_idx + 1,
+                "scene_name": item_meta.get("scene_name", ""),
+                "cur_frame": item_meta.get("cur_frame", ""),
+                "next_frame": item_meta.get("next_frame", ""),
+                "source_is_keyframe": item_meta.get("keyframe", 0),
+                "motion_score": motion_score["combined"],
+                "motion_translation": motion_score["translation"],
+                "motion_rotation": motion_score["rotation"],
+                "error_score": error_score["l1"],
+                "mse": error_score["mse"],
+                "psnr_before_refine": error_score["psnr"],
+                "flow_score": flow_score["mean"],
+                "flow_p90": flow_score["p90"],
+                "flow_max": flow_score["max"],
+            }
+            frame_scores.append(frame_record)
+            print(
+                f"[frame {frame_record['frame_index']:03d}] "
+                f"{frame_record['cur_frame']} -> {frame_record['next_frame']} "
+                f"motion={frame_record['motion_score']:.6f} "
+                f"(xyz={frame_record['motion_translation']:.6f}, rot={frame_record['motion_rotation']:.6f}) "
+                f"flow={frame_record['flow_score']:.6f} "
+                f"(p90={frame_record['flow_p90']:.6f}) "
+                f"error_l1={frame_record['error_score']:.6f} "
+                f"psnr={frame_record['psnr_before_refine']:.4f}"
+            )
+
         depth_pred = out['depth_pred'][-1:,1:].squeeze(2)
         stream_gs = out["3dgs"][-1]
         mask_num.append(len(stream_gs.mask))
         points_num.append(stream_gs.get_xyz.shape[0])
 
+        adaptive_refine_index = None
+        if adaptive_enabled:
+            current_record = frame_scores[-1]
+            current_frame_index = current_record["frame_index"]
+            current_gap = current_frame_index - last_keyframe_frame
+            error_threshold = compute_history_quantile(
+                error_history, adaptive_error_quantile, fallback=current_record["error_score"]
+            )
+            flow_threshold = compute_history_quantile(
+                flow_history, adaptive_flow_quantile, fallback=current_record["flow_score"]
+            )
+            error_median = compute_history_quantile(
+                error_history, 0.5, fallback=current_record["error_score"]
+            )
+            error_hit = current_record["error_score"] > error_threshold
+            flow_hit = current_record["flow_score"] > flow_threshold
+            flow_guarded_hit = flow_hit and current_record["error_score"] > error_median
+
+            adaptive_reason = ""
+            if current_gap >= adaptive_max_gap:
+                adaptive_reason = "max_gap"
+            elif current_gap >= adaptive_min_gap and len(error_history) >= adaptive_warmup:
+                if adaptive_trigger_mode == "error_only":
+                    if error_hit:
+                        adaptive_reason = "error"
+                elif adaptive_trigger_mode == "flow_only":
+                    if adaptive_use_flow and flow_hit:
+                        adaptive_reason = "flow"
+                elif adaptive_trigger_mode == "error_and_flow":
+                    if adaptive_use_flow and error_hit and flow_hit:
+                        adaptive_reason = "error_and_flow"
+                elif adaptive_trigger_mode == "error_or_flow":
+                    if error_hit:
+                        adaptive_reason = "error"
+                    elif adaptive_use_flow and flow_hit:
+                        adaptive_reason = "flow"
+                else:
+                    if error_hit:
+                        adaptive_reason = "error"
+                    elif adaptive_use_flow and flow_guarded_hit:
+                        adaptive_reason = "flow"
+
+            current_record["gap_from_keyframe"] = current_gap
+            current_record["error_threshold"] = error_threshold
+            current_record["flow_threshold"] = flow_threshold
+            current_record["error_hit"] = error_hit
+            current_record["flow_hit"] = flow_hit
+            current_record["trigger_mode"] = adaptive_trigger_mode
+            current_record["adaptive_reason"] = adaptive_reason
+            current_record["adaptive_trigger"] = bool(adaptive_reason)
+
+            if adaptive_reason:
+                adaptive_refine_index = current_frame_index
+                print(
+                    f"[adaptive] trigger frame={current_frame_index:03d} "
+                    f"reason={adaptive_reason} gap={current_gap} "
+                    f"error={current_record['error_score']:.6f}/{error_threshold:.6f} "
+                    f"flow={current_record['flow_score']:.6f}/{flow_threshold:.6f}"
+                )
+
+            error_history.append(current_record["error_score"])
+            flow_history.append(current_record["flow_score"])
 
 
         if cfg.opt.refine_gs:
             # key-frame guided streaming
             start_time = time.time()
-            if ((idx+1)*cfg.opt.eval_batch_size) in dataset.refine_dataset:
+            default_refine_index = int(batch.get("block_end_index", torch.tensor((idx + 1) * cfg.opt.eval_batch_size)).item())
+            refine_index = None
+            if adaptive_enabled:
+                refine_index = adaptive_refine_index
+            elif default_refine_index in getattr(dataset, "refine_items_set", set()):
+                refine_index = default_refine_index
+
+            refine_entry = dataset.get_refine_entry(refine_index) if refine_index is not None else None
+            if refine_index is not None and refine_entry is not None:
                 with torch.enable_grad():
 
                     viewpoint_cam = None
@@ -263,14 +464,14 @@ def infer(cfg):
 
                     for iteration in range(cfg.opt.refine_iterations):
                         if not viewpoint_cam:
-                            viewpoint_cam = dataset.refine_dataset[(idx+1)*cfg.opt.eval_batch_size]["c2ws"].copy()
-                            viewpoint_img = dataset.refine_dataset[(idx+1)*cfg.opt.eval_batch_size]["images"].copy()
+                            viewpoint_cam = refine_entry["c2ws"].copy()
+                            viewpoint_img = refine_entry["images"].copy()
 
                         pick = randint(0, len(viewpoint_cam)-1)
                         c2w = viewpoint_cam.pop(pick).to("cuda")
                         gt_image = viewpoint_img.pop(pick).to("cuda")
-                        FOV = dataset.refine_dataset[(idx+1)*cfg.opt.eval_batch_size]["FOV"].to("cuda")
-                        bg = dataset.refine_dataset[(idx+1)*cfg.opt.eval_batch_size]["bg"].to("cuda")
+                        FOV = refine_entry["FOV"].to("cuda")
+                        bg = refine_entry["bg"].to("cuda")
                         cam = Camera.from_c2w(c2w, FOV,  gt_image.shape[-2:])
                         if cfg.opt.use_ntc:
                             gs_model.query_ntc()
@@ -304,6 +505,8 @@ def infer(cfg):
                             gs_model.optimizer.zero_grad(set_to_none = True)
 
                     stream_gs = gs_model.convert2stream()
+                    if adaptive_enabled:
+                        last_keyframe_frame = refine_index
 
                 c2w = batch["c2w_output"][0,0]                
                 FOV = batch["FOV"][0]
@@ -323,7 +526,8 @@ def infer(cfg):
 
         if cfg.opt.free_view:
             #generate free view
-            start_view = idx*cfg.opt.eval_batch_size
+            start_view = int(batch.get("block_start_index", torch.tensor(idx * cfg.opt.eval_batch_size)).item())
+            free_view_gs_model = igs.find(cfg.opt.gs_model_cls)(cfg.opt.gs_model)
             for i in range(len(out["3dgs"])):
                 gs = out["3dgs"][i]
                 c2w = dataset.free_poses[start_view+i].to("cuda")
@@ -333,9 +537,9 @@ def infer(cfg):
                 FOV = batch["FOV"][0]
 
                 cam = Camera.from_c2w(c2w, FOV, batch['resolution'][0])
-                gs_model.load_fromstream(gs, cfg.opt.training_lr, refine_item=cfg.opt.refine_item, mask=big_mask)
+                free_view_gs_model.load_fromstream(gs, cfg.opt.training_lr, refine_item=cfg.opt.refine_item, mask=big_mask)
 
-                render_pkg = forward_single_view(gs_model, cam, batch['background_color'][0], sh_degree=cfg.data.data.max_sh_degree)
+                render_pkg = forward_single_view(free_view_gs_model, cam, batch['background_color'][0], sh_degree=cfg.data.data.max_sh_degree)
                 render_image, depth_pred_ = render_pkg["images_pred"], render_pkg["depth_pred"]
                 free_views.append(render_image)
 
@@ -350,7 +554,16 @@ def infer(cfg):
     total_time = pbar.format_dict['elapsed'] # use all the time, same with the paper report
     print("total time", total_time)
     print("per frame train time:", total_time/len(psnrs))
-    result = {'psnr':{f"frame_{i+1}": psnrs[i] for i in range(len(psnrs))}, "avg":np.mean(psnrs), "total_time":total_time,"mask_num":mask_num, "points_num":points_num, "fps":fps,"per_frame_times":perframe_times}
+    result = {
+        'psnr': {f"frame_{i+1}": psnrs[i] for i in range(len(psnrs))},
+        "avg": np.mean(psnrs),
+        "total_time": total_time,
+        "mask_num": mask_num,
+        "points_num": points_num,
+        "fps": fps,
+        "per_frame_times": perframe_times,
+        "frame_scores": frame_scores,
+    }
     resultes_path = f'{cfg.opt.workspace}/results.json'
     with open(resultes_path, 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False,indent=4)

@@ -2,6 +2,7 @@ import os
 import cv2
 import random
 import json
+import numbers
 from dataclasses import dataclass, field
 import numpy as np
 from PIL import Image
@@ -58,6 +59,7 @@ class N3dDatasetConfig:
     max_sh_degree:int = 3
 
     up_sample: bool =True
+    group_by_cur_frame: bool = False
     # key_frame:bool = False
 class N3dDataset(Dataset):
 
@@ -80,6 +82,23 @@ class N3dDataset(Dataset):
                 self.items = n3d_paths['train']
             else:
                 self.items = n3d_paths['val']
+
+        self.group_by_cur_frame = (not self.training) and self.cfg.group_by_cur_frame
+        self.block_indices = []
+        self.block_end_indices = []
+        if self.group_by_cur_frame:
+            current_block = []
+            current_cur_frame = None
+            for item_idx, item in enumerate(self.items):
+                if current_cur_frame is None or item["cur_frame"] == current_cur_frame:
+                    current_block.append(item_idx)
+                else:
+                    self.block_indices.append(current_block)
+                    current_block = [item_idx]
+                current_cur_frame = item["cur_frame"]
+            if current_block:
+                self.block_indices.append(current_block)
+            self.block_end_indices = [block[-1] + 1 for block in self.block_indices]
 
        
         self.background_color = torch.as_tensor(self.cfg.background_color)
@@ -134,25 +153,44 @@ class N3dDataset(Dataset):
         return self.free_poses
 
     def build_refine_dataset(self,eval_batch_size):
-        self.refine_items = [i for i in range(eval_batch_size,len(self.items)+1,eval_batch_size)]
+        if self.group_by_cur_frame:
+            self.refine_items = self.block_end_indices
+        else:
+            self.refine_items = [i for i in range(eval_batch_size,len(self.items)+1,eval_batch_size)]
         print("building key frames: ", self.refine_items)
+        self.refine_dataset = {}
+        self.refine_items_set = set(self.refine_items)
+
+        # For many refine candidates (e.g. online adaptive eval), preloading all
+        # high-res multiview images can exhaust RAM. In that case we load on demand.
+        if len(self.refine_items) > 12:
+            return
+
         refine_dataset = {}
-        
         with ThreadPoolExecutor() as executor:
             futures = [executor.submit(process_item, idx, self) for idx in self.refine_items]
-            
+
             for future in tqdm(as_completed(futures), total=len(futures)):
                 idx, res_dict = future.result()
                 refine_dataset.update({idx: res_dict})
-        
-        # refine_dataset["resolution"] = torch.tensor([self.cfg.output_height, self.cfg.output_width])
+
         self.refine_dataset = refine_dataset
 
+    def get_refine_entry(self, idx):
+        if idx not in getattr(self, "refine_items_set", set()):
+            return None
+        if idx not in self.refine_dataset:
+            _, res_dict = process_item(idx, self)
+            self.refine_dataset[idx] = res_dict
+        return self.refine_dataset[idx]
+
     def __len__(self):
+        if self.group_by_cur_frame:
+            return len(self.block_indices)
         return len(self.items)
         
 
-    def __getitem__(self, idx):
+    def _load_single_item(self, idx):
         '''
         {
             "input_cur_images":[V_input,H,W]
@@ -371,7 +409,45 @@ class N3dDataset(Dataset):
 
         return results
 
+    def __getitem__(self, idx):
+        if not self.group_by_cur_frame:
+            return self._load_single_item(idx)
+
+        item_indices = self.block_indices[idx]
+        block_items = [self._load_single_item(item_idx) for item_idx in item_indices]
+        first_item = block_items[0]
+
+        merged = {}
+        for key, value in first_item.items():
+            if isinstance(value, torch.Tensor):
+                merged[key] = torch.stack([item[key] for item in block_items], dim=0)
+            elif isinstance(value, numbers.Number):
+                merged[key] = torch.tensor([item[key] for item in block_items])
+            elif key == "gs_path":
+                merged[key] = value
+            else:
+                merged[key] = value
+
+        merged["item_indices"] = torch.tensor(item_indices, dtype=torch.long)
+        merged["block_length"] = torch.tensor(len(item_indices), dtype=torch.long)
+        merged["block_start_index"] = torch.tensor(item_indices[0], dtype=torch.long)
+        merged["block_end_index"] = torch.tensor(item_indices[-1] + 1, dtype=torch.long)
+        return merged
+
     def collate(self, batch):
+        if self.group_by_cur_frame:
+            batch = batch[0]
+            gs_list = []
+            points_list = []
+            gs_path = batch.get("gs_path", "")
+            if gs_path != "":
+                gs = load_ply(gs_path, self.cfg.max_sh_degree)
+                points = gs.get_xyz
+                gs_list.append(gs)
+                points_list.append(points)
+            batch.update({"gs": gs_list, "points": points_list})
+            return batch
+
         batch = torch.utils.data.default_collate(batch)
         gs_list = []
         points_list = []
